@@ -40,9 +40,10 @@ echo "== package"
 # Diagnostics-only parts of the .NET runtime (debugger, crash dumps, tracing).
 for f in libmscordaccore.so libmscordbi.so libcoreclrtraceptprovider.so createdump; do rm -f "$STAGE/hp1/engine/$f"; done
 cp -r port/. "$STAGE/"
+mkdir -p "$STAGE/hp1/licenses/hpengine-patches"
 cp $SRC/LICENSE "$STAGE/hp1/licenses/LICENSE.HPEngine.txt"
 cp $SRC/THIRD_PARTY_NOTICES.md "$STAGE/hp1/licenses/THIRD_PARTY_NOTICES.HPEngine.md"
-mkdir -p "$STAGE/hp1/licenses/hpengine-patches" && cp patches/*.patch versions.sh "$STAGE/hp1/licenses/hpengine-patches/"
+cp patches/*.patch versions.sh "$STAGE/hp1/licenses/hpengine-patches/"
 chmod +x "$STAGE"/*.sh "$STAGE/hp1/engine/HPEngine"
 python3 -m json.tool "$STAGE/hp1/port.json" > /dev/null
 # No game files in the package, ever.
