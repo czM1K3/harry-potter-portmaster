@@ -26,9 +26,11 @@ if [ "${1:-}" != "--dev" ]; then
     [ -d $SRC ] || git clone -q hpengine $SRC
     # The patches go into the package: they carry this name, not the builder's own.
     git -C $SRC config user.name hp1-port; git -C $SRC config user.email hp1-port@localhost
+    # .NET writes the commit id and origin URL into the binaries: both are kept the same on every machine and day.
+    git -C $SRC remote set-url origin "$(git config -f .gitmodules submodule.hpengine.url)"
     git -C $SRC fetch -q --tags "$ROOT/hpengine" HEAD
     git -C $SRC checkout -q -B port "$COMMIT"
-    git -C $SRC am -q "$ROOT"/patches/*.patch
+    git -C $SRC am -q --committer-date-is-author-date "$ROOT"/patches/*.patch
 fi
 
 STAGE=$(mktemp -d "$ROOT/work/stage.XXXXXX")
