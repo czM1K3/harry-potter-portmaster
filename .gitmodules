@@ -1,0 +1,3 @@
+[submodule "hpengine"]
+	path = hpengine
+	url = https://github.com/artemnikonov/hpengine.git

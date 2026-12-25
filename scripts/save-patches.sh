@@ -1,11 +1,11 @@
 #!/bin/bash
-# Writes the commits of work/hpengine on top of the pinned upstream commit to patches/.
+# Writes the commits of work/hpengine on top of the hpengine submodule's commit to patches/.
 #   --check   only tell (exit code) whether patches/ already matches them
 set -euo pipefail
 cd "$(dirname "$0")/.."
-source ./versions.sh
+base=$(git -C hpengine rev-parse HEAD)
 new=$(mktemp -d work/patches.XXXXXX)
-git -C work/hpengine format-patch -q --zero-commit --no-signature -N -o "$PWD/$new" "$HPENGINE_COMMIT"
+git -C work/hpengine format-patch -q --zero-commit --no-signature -N -o "$PWD/$new" "$base"
 if [ "${1:-}" = "--check" ]; then
     code=0; diff -rq "$new" patches > /dev/null || code=1
 else
