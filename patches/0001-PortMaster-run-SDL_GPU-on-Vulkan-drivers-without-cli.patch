@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hp1-port <hp1-port@localhost>
+Date: Fri, 25 Dec 2026 13:28:52 +0100
+Subject: [PATCH] PortMaster: run SDL_GPU on Vulkan drivers without clip
+ distance / depth clamp (Mali Bifrost)
+
+SDL_CreateGPUDevice asks for shaderClipDistance, depthClamp, drawIndirectFirstInstance and (SDL 3.5)
+vertexPipelineStoresAndAtomics. Arm's Mali-G52 driver lacks some of them and the engine uses none, so on
+Linux arm64 they are not requested and pipelines clip at the depth bounds instead of clamping.
+---
+ hpengine/SdlHudPass.cs  |  2 +-
+ hpengine/SdlRenderer.cs | 22 +++++++++++++++++++++-
+ 2 files changed, 22 insertions(+), 2 deletions(-)
+
+diff --git a/hpengine/SdlHudPass.cs b/hpengine/SdlHudPass.cs
+index 03af5a3..852d2b7 100644
+--- a/hpengine/SdlHudPass.cs
++++ b/hpengine/SdlHudPass.cs
+@@ -67,7 +67,7 @@ namespace HPEngine
+                     vertex_shader = vs, fragment_shader = fs,
+                     vertex_input_state = new SDL_GPUVertexInputState { vertex_buffer_descriptions = &vbd, num_vertex_buffers = 1, vertex_attributes = attrs, num_vertex_attributes = 3 },
+                     primitive_type = SDL_GPUPrimitiveType.SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
+-                    rasterizer_state = new SDL_GPURasterizerState { fill_mode = SDL_GPUFillMode.SDL_GPU_FILLMODE_FILL, cull_mode = SDL_GPUCullMode.SDL_GPU_CULLMODE_NONE },
++                    rasterizer_state = new SDL_GPURasterizerState { fill_mode = SDL_GPUFillMode.SDL_GPU_FILLMODE_FILL, cull_mode = SDL_GPUCullMode.SDL_GPU_CULLMODE_NONE, enable_depth_clip = DepthClip },
+                     target_info = new SDL_GPUGraphicsPipelineTargetInfo { color_target_descriptions = &ctd, num_color_targets = 1 },
+                 };
+                 _hudPipe[(int)hb] = SDL_CreateGPUGraphicsPipeline(_dev, &ci);
+diff --git a/hpengine/SdlRenderer.cs b/hpengine/SdlRenderer.cs
+index 38df7fb..a9cf102 100644
+--- a/hpengine/SdlRenderer.cs
++++ b/hpengine/SdlRenderer.cs
+@@ -74,11 +74,30 @@ namespace HPEngine
+             Add("driver info", SDL_GetStringProperty(props, SDL_PROP_GPU_DEVICE_DRIVER_INFO_STRING, null));
+             return s;
+         }
++        // PORT (PortMaster): SDL_CreateGPUDevice refuses a Vulkan device without shaderClipDistance or depthClamp; Arm's driver for
++        // Mali Bifrost has neither. Nothing here uses clip distances (the clip plane is a discard in classic.hlsl) or indirect
++        // draws, so on Linux arm64 those features are not asked for, and the pipelines clip at the depth bounds, as Direct3D 7
++        // did (DepthClip).
++        public static readonly bool DepthClip = OperatingSystem.IsLinux() && RuntimeInformation.ProcessArchitecture == Architecture.Arm64;
++        static SDL_GPUDevice* CreateDevice()
++        {
++            if (!DepthClip) return SDL_CreateGPUDevice(Shaders.Supported, false, (byte*)null);
++            var props = SDL_CreateProperties();
++            SDL_SetBooleanProperty(props, "SDL.gpu.device.create.shaders.spirv", true);
++            SDL_SetBooleanProperty(props, "SDL.gpu.device.create.debugmode", Environment.GetEnvironmentVariable("HPE_GPU_DEBUG") == "1");
++            SDL_SetBooleanProperty(props, "SDL.gpu.device.create.feature.clip_distance", false);
++            SDL_SetBooleanProperty(props, "SDL.gpu.device.create.feature.depth_clamping", false);
++            SDL_SetBooleanProperty(props, "SDL.gpu.device.create.feature.indirect_draw_first_instance", false);
++            SDL_SetBooleanProperty(props, "SDL.gpu.device.create.feature.vertex_stage_storage_write", false);   // SDL 3.5: vertexPipelineStoresAndAtomics
++            var dev = SDL_CreateGPUDeviceWithProperties(props);
++            SDL_DestroyProperties(props);
++            return dev;
++        }
+         public bool Create(bool window, int w, int h, bool offscreenWindow = false)
+         {
+             Width = w; Height = h;
+             // SDL picks the backend (Metal / Vulkan / D3D12); blob format by what the device accepts.
+-            _dev = SDL_CreateGPUDevice(Shaders.Supported, false, (byte*)null);
++            _dev = CreateDevice();
+             if (_dev == null) return false;
+             Driver = SDL_GetGPUDeviceDriver(_dev);
+             _shaderFmt = Shaders.Pick(SDL_GetGPUShaderFormats(_dev));
+@@ -346,6 +365,7 @@ namespace HPEngine
+                     {
+                         fill_mode = SDL_GPUFillMode.SDL_GPU_FILLMODE_FILL,
+                         front_face = FrontFace,
++                        enable_depth_clip = DepthClip,
+                         cull_mode = cull == 0 ? SDL_GPUCullMode.SDL_GPU_CULLMODE_NONE : cull == 1 ? SDL_GPUCullMode.SDL_GPU_CULLMODE_BACK : SDL_GPUCullMode.SDL_GPU_CULLMODE_FRONT
+                     },
+                     depth_stencil_state = new SDL_GPUDepthStencilState

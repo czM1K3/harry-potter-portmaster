@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hp1-port <hp1-port@localhost>
+Date: Fri, 25 Dec 2026 13:49:14 +0100
+Subject: [PATCH] Gamepad: shipped Joy* lines must not hide the HP1 pad
+ defaults
+
+Some discs ship Unreal's own joystick bindings in DefUser.ini (Joy13=InventoryNext,
+Joy3=Fire, ...). They took precedence over the pad defaults, so the left stick could
+not walk forward and X, Y, LB, RB and RT did the wrong thing.
+---
+ HP1.Core/Runtime/World/UEInput.Gamepad.cs | 21 +++++++++++++++++++--
+ 1 file changed, 19 insertions(+), 2 deletions(-)
+
+diff --git a/HP1.Core/Runtime/World/UEInput.Gamepad.cs b/HP1.Core/Runtime/World/UEInput.Gamepad.cs
+index 48bbbc2..0050761 100644
+--- a/HP1.Core/Runtime/World/UEInput.Gamepad.cs
++++ b/HP1.Core/Runtime/World/UEInput.Gamepad.cs
+@@ -270,6 +270,7 @@ namespace HP1.UEScript
+             InitJoystick(config, commandLine, () => new JoyCaps { NumButtons = 16, Caps = 0x30 }, null);
+             if (_joyCaps.NumButtons == 0) return;
+             _gamepad = read;
++            _padConfig = config;
+             _padDefaults = !string.Equals(config.Get(UEConfig.ScopeSystem, UEConfig.HPEngineSection, GamepadDefaultsKey), "False",
+                 StringComparison.OrdinalIgnoreCase);
+             _padSaved = string.Equals(config.Get(UEConfig.ScopeSystem, UEConfig.HPEngineSection, GamepadBindingsSavedKey), "True",
+@@ -311,10 +312,19 @@ namespace HP1.UEScript
+         // Key dispatch (UInput::Process, the Hold pass): the user's binding, else — with a gamepad connected and the
+         // defaults not yet saved into the config — the pad default.
+         bool _padDefaults, _padSaved, _padConnected;
++        UEConfig _padConfig;
++        // Some HP1 discs (the EU English/French/German one) ship Joy* lines that are NOT empty: Unreal's leftovers such as
++        // Joy3=Fire, Joy5=NextWeapon, Joy13=InventoryNext. They name joystick buttons, not this pad's slots, and would hide the
++        // defaults (Joy13 is the stick's "up": no walking forward). While the defaults are on, a line that only the shipped
++        // DefUser.ini carries does not count; one the player saved does.
++        bool ShippedPadLine(string key) => UEGameProfile.Current.Game == UEEdition.Game.HP1 && IsPadKey(key)
++            && _padConfig is not null && !_padConfig.HasOverlay(UEConfig.ScopeUser, UEConsoleCommand.InputSection, key);
+         internal bool TryGetDispatchBinding(string key, out string command)
+         {
+-            if (_bindings.TryGetValue(key, out command)) return true;
+-            if (_padDefaults && !_padSaved && _gamepad is not null && _padConnected)
++            bool defaults = _padDefaults && !_padSaved && _gamepad is not null && _padConnected;
++            if (_bindings.TryGetValue(key, out command) && !(defaults && ShippedPadLine(key))) return true;
++            command = null;
++            if (defaults)
+                 foreach (var (k, c) in GamepadDefaultBindings)
+                     if (string.Equals(k, key, StringComparison.OrdinalIgnoreCase)) { command = c; return true; }
+             return false;
+@@ -327,6 +337,13 @@ namespace HP1.UEScript
+         internal void KeepPadDefaults(UEConfig config, string key)
+         {
+             if (config is null || _gamepad is null || !_padDefaults || _padSaved || !IsPadKey(key)) return;
++            // The shipped lines the defaults hid (ShippedPadLine) stay hidden: saved as cleared.
++            foreach (var (k, _) in GamepadKeyNames())
++                if (_bindings.ContainsKey(k) && ShippedPadLine(k))
++                {
++                    _bindings.Remove(k);
++                    config.Set(UEConfig.ScopeUser, UEConsoleCommand.InputSection, k, "");
++                }
+             foreach (var (k, c) in GamepadDefaultBindings)
+                 if (!_bindings.ContainsKey(k))
+                 {
