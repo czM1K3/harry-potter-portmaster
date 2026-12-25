@@ -1,0 +1,326 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hp1-port <hp1-port@localhost>
+Date: Fri, 25 Dec 2026 23:21:14 +0100
+Subject: [PATCH] HP2: a start screen with a gamepad (--hp2-menu)
+
+Chamber of Secrets chooses its save slot before the engine starts, in the dialog
+of the original's Game.exe, which the desktop launcher replaces. --hp2-menu with
+--hp2-savedir shows that dialog's pages in the game window instead.
+---
+ hpengine/HPEngineProgram.cs |   3 +
+ hpengine/Hp2StartMenu.cs    | 292 ++++++++++++++++++++++++++++++++++++
+ 2 files changed, 295 insertions(+)
+ create mode 100644 hpengine/Hp2StartMenu.cs
+
+diff --git a/hpengine/HPEngineProgram.cs b/hpengine/HPEngineProgram.cs
+index b6cf773..dde89b4 100644
+--- a/hpengine/HPEngineProgram.cs
++++ b/hpengine/HPEngineProgram.cs
+@@ -160,6 +160,9 @@ namespace HPEngine
+                 if (dialog) FatalBox(e.Message);
+                 return HPEngine.Packaging.InstallRoot.ExitCode;
+             }
++            // PORT (PortMaster): the game's own New Game / Load Game screen before the engine starts (Hp2StartMenu.cs)
++            if (hp2CmdLine is null && hp2SaveDir is not null && args.Contains("--hp2-menu") && UEEdition.Of(root).Game == UEEdition.Game.HP2
++                && (hp2CmdLine = Hp2StartMenu.Run(root, Path.GetFullPath(hp2SaveDir))) is null) return 0;
+             // HP2's command line as Game.exe passes it to the engine (UEGameEngine.ParseHp2CommandLine).
+             var hp2Cmd = hp2CmdLine is null ? default : UEGameEngine.ParseHp2CommandLine(hp2CmdLine);
+             map ??= hp2Cmd.Map;
+diff --git a/hpengine/Hp2StartMenu.cs b/hpengine/Hp2StartMenu.cs
+new file mode 100644
+index 0000000..e71451b
+--- /dev/null
++++ b/hpengine/Hp2StartMenu.cs
+@@ -0,0 +1,292 @@
++// PORT (PortMaster): Chamber of Secrets' start screen for a device without HPEngine's desktop launcher (--hp2-menu).
++// The game picks its save slot before the engine starts: the original's Game.exe shows a dialog (Main Menu / New Game / Load
++// Game, six slots) and starts the engine with "PrivetDr.unr  -SAVESLOT=n" or " -LOADGAME=0  -SAVESLOT=n". This is that dialog
++// with a gamepad (or keyboard): its pages, texts and pictures from the player's own copy (Help/*.bmp, System/Thumbnails,
++// Startup and HPMenu text files), its rules as in launcher/Desktop/Logic.cs Hp2FrontEnd (slot n = <savedir>/Slot<n>, used when
++// its save0.hp1sav is not empty, cleared for a new game). Its Options page is left out: the game's own menu has them.
++using System;
++using System.Collections.Generic;
++using System.IO;
++using System.Linq;
++using HP1.Core;
++using HP1.UEScript;
++using HPEngine.Packaging;
++using SDL;
++using static SDL.SDL3;
++
++namespace HPEngine
++{
++    static unsafe class Hp2StartMenu
++    {
++        const int Slots = 6;
++        const string SaveFile = "save0.hp1sav";
++
++        enum Page { Main, New, Load, Replace }
++
++        static SDL_Window* _window;
++        static SDL_Surface* _screen;
++        static readonly Dictionary<string, nint> _images = new();
++        static string _root, _saveDir, _language;
++
++        // The engine's command line for what the player chose; null: Exit.
++        public static string Run(string root, string saveDir)
++        {
++            _root = root; _saveDir = saveDir;
++            string ini = UEInstallPath.File(Path.Combine(root, "System", "Default.ini"));
++            _language = (ini is null ? null : GameLanguage.Read(GameLanguage.Load(ini), "Engine.Engine", "Language")) ?? "int";
++            if (!SDL_Init(SDL_InitFlags.SDL_INIT_VIDEO)) throw new InvalidOperationException("start menu: " + SDL_GetError());
++            _window = SDL_CreateWindow("Harry Potter", 854, 480, SDL_WindowFlags.SDL_WINDOW_FULLSCREEN);
++            if (_window == null) throw new InvalidOperationException("start menu: " + SDL_GetError());
++            SDL_HideCursor();
++            try { return Loop(); }
++            finally
++            {
++                foreach (nint i in _images.Values) if (i != 0) SDL_DestroySurface((SDL_Surface*)i);
++                _images.Clear();
++                SDL_ShowCursor();
++                SDL_DestroyWindow(_window);
++                SDL_PumpEvents();
++            }
++        }
++
++        static string Loop()
++        {
++            var page = Page.Main;
++            int newSlot = Enumerable.Range(1, Slots).FirstOrDefault(n => !Used(n), 1);
++            int focus = Latest() > 0 ? 1 : 0;   // Load Game when there is one
++            uint held = uint.MaxValue;          // what is down when the screen comes up does not count
++            long repeatAt = 0;
++            bool draw = true;
++            while (true)
++            {
++                var keys = new List<int>();     // UEInput.Pad* buttons
++                SDL_Event e;
++                while (SDL_PollEvent(&e))
++                {
++                    if (e.Type is SDL_EventType.SDL_EVENT_QUIT or SDL_EventType.SDL_EVENT_WINDOW_CLOSE_REQUESTED) return null;
++                    if (e.Type is SDL_EventType.SDL_EVENT_WINDOW_EXPOSED or SDL_EventType.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) draw = true;
++                    if (e.Type == SDL_EventType.SDL_EVENT_KEY_DOWN)
++                        keys.Add(e.key.key switch
++                        {
++                            SDL_Keycode.SDLK_UP => UEInput.PadDPadUp, SDL_Keycode.SDLK_DOWN => UEInput.PadDPadDown,
++                            SDL_Keycode.SDLK_LEFT => UEInput.PadDPadLeft, SDL_Keycode.SDLK_RIGHT => UEInput.PadDPadRight,
++                            SDL_Keycode.SDLK_RETURN or SDL_Keycode.SDLK_SPACE => UEInput.PadSouth,
++                            SDL_Keycode.SDLK_ESCAPE => UEInput.PadEast,
++                            _ => -1,
++                        });
++                }
++                uint now = 0;
++                if (Input.SdlGamepad.Read(out var pad))
++                {
++                    now = pad.Buttons;
++                    if (pad.LeftY < -20000) now |= 1u << UEInput.PadDPadUp;
++                    if (pad.LeftY > 20000) now |= 1u << UEInput.PadDPadDown;
++                    if (pad.LeftX < -20000) now |= 1u << UEInput.PadDPadLeft;
++                    if (pad.LeftX > 20000) now |= 1u << UEInput.PadDPadRight;
++                }
++                const uint directions = 1u << UEInput.PadDPadUp | 1u << UEInput.PadDPadDown | 1u << UEInput.PadDPadLeft | 1u << UEInput.PadDPadRight;
++                long t = Environment.TickCount64;
++                uint pressed = now & ~held;
++                if (pressed != 0) repeatAt = t + 400;
++                else if ((now & directions) != 0 && t >= repeatAt && held != uint.MaxValue) { pressed = now & directions; repeatAt = t + 150; }
++                held = now;
++                for (int b = 0; b < 32; b++) if ((pressed & 1u << b) != 0) keys.Add(b);
++
++                foreach (int k in keys)
++                {
++                    draw = true;
++                    bool go = k is UEInput.PadSouth or UEInput.PadStart, back = k == UEInput.PadEast;
++                    int dx = k == UEInput.PadDPadRight ? 1 : k == UEInput.PadDPadLeft ? -1 : 0, dy = k == UEInput.PadDPadDown ? 1 : k == UEInput.PadDPadUp ? -1 : 0;
++                    switch (page)
++                    {
++                        case Page.Main:
++                            focus = (focus + dy + 3) % 3;
++                            if (!go) break;
++                            if (focus == 2) return null;
++                            page = focus == 0 ? Page.New : Page.Load;
++                            focus = (page == Page.New ? newSlot : Math.Max(1, Latest())) - 1;
++                            break;
++                        case Page.New:
++                        case Page.Load:
++                            focus = (focus / 3 + dy + 2) % 2 * 3 + (focus % 3 + dx + 3) % 3;
++                            if (back) { focus = page == Page.New ? 0 : 1; page = Page.Main; }
++                            else if (go && page == Page.Load && Used(focus + 1)) return " -LOADGAME=0  -SAVESLOT=" + (focus + 1);
++                            else if (go && page == Page.New)
++                            {
++                                newSlot = focus + 1;
++                                if (!Used(newSlot)) return New(newSlot);
++                                page = Page.Replace; focus = 1;   // No
++                            }
++                            break;
++                        case Page.Replace:
++                            if (dx != 0 || dy != 0) focus ^= 1;
++                            if (go && focus == 0) return New(newSlot);
++                            if (go || back) { page = Page.New; focus = newSlot - 1; }
++                            break;
++                    }
++                    if (page == Page.Main && focus > 2) focus = 0;
++                }
++                if (draw) { draw = false; Draw(page, focus, newSlot); }
++                SDL_Delay(15);
++            }
++        }
++
++        // ---- slots ----
++        static string Dir(int slot) => Path.Combine(_saveDir, "Slot" + slot);
++        static bool Used(int slot) => new FileInfo(Path.Combine(Dir(slot), SaveFile)) is { Exists: true, Length: > 0 };
++        static int Latest() => Enumerable.Range(1, Slots).Where(Used).OrderByDescending(n => File.GetLastWriteTimeUtc(Path.Combine(Dir(n), SaveFile))).FirstOrDefault();
++
++        // A new game starts from an empty slot: its files and its cache folder go.
++        static string New(int slot)
++        {
++            Directory.CreateDirectory(Dir(slot));
++            foreach (string f in Directory.GetFiles(Dir(slot))) File.Delete(f);
++            string cache = Path.Combine(Dir(slot), "cache");
++            if (Directory.Exists(cache)) Directory.Delete(cache, true);
++            return "PrivetDr.unr  -SAVESLOT=" + slot;
++        }
++
++        // ---- the player's own texts and pictures ----
++        static string Text(string package, string section, string key, string english)
++        {
++            foreach (string ext in new[] { _language, "int" })
++                if (UEInstallPath.File(Path.Combine(_root, "System", package + "." + ext)) is { } f && GameLanguage.Read(GameLanguage.Load(f), section, key) is { Length: > 0 } v)
++                    return v;
++            return english;
++        }
++        static string Menu(string key, string english) => Text("HPMenu", "All", key, english);
++
++        static SDL_Surface* Image(string path)
++        {
++            if (_images.TryGetValue(path, out nint i)) return (SDL_Surface*)i;
++            SDL_Surface* s = null;
++            if (UEInstallPath.File(path) is { } f)
++            {
++                byte[] bytes = File.ReadAllBytes(f);
++                SDL_Surface* bmp;
++                fixed (byte* p = bytes) bmp = SDL_LoadBMP_IO(SDL_IOFromConstMem((nint)p, (nuint)bytes.Length), true);
++                if (bmp != null) { s = SDL_ConvertSurface(bmp, SDL_PixelFormat.SDL_PIXELFORMAT_XRGB8888); SDL_DestroySurface(bmp); }
++            }
++            _images[path] = (nint)s;
++            return s;
++        }
++        static SDL_Surface* Help(string name) => Image(Path.Combine(_root, "Help", name));
++
++        // ---- drawing: a 480-line layout, centred, at the window's size ----
++        static double _u;
++        static int _ox;
++        static int Px(double v) => (int)Math.Round(v * _u);
++
++        static void Put(SDL_Surface* s, double x, double y, double w, double h)
++        {
++            if (s == null) return;
++            var d = new SDL_Rect { x = _ox + Px(x), y = Px(y), w = Px(w), h = Px(h) };
++            SDL_BlitSurfaceScaled(s, null, _screen, &d, SDL_ScaleMode.SDL_SCALEMODE_LINEAR);
++        }
++
++        static void Frame(double x, double y, double w, double h, uint rgb)
++        {
++            int t = Math.Max(2, Px(3)), px = _ox + Px(x), py = Px(y), pw = Px(w), ph = Px(h);
++            var r = stackalloc SDL_Rect[4];
++            r[0] = new SDL_Rect { x = px - t, y = py - t, w = pw + 2 * t, h = t };
++            r[1] = new SDL_Rect { x = px - t, y = py + ph, w = pw + 2 * t, h = t };
++            r[2] = new SDL_Rect { x = px - t, y = py, w = t, h = ph };
++            r[3] = new SDL_Rect { x = px + pw, y = py, w = t, h = ph };
++            SDL_FillSurfaceRects(_screen, r, 4, rgb);
++        }
++
++        // One line centred at x (640 wide layout), its top at y.
++        static void Write(string text, double x, double y, int size, uint rgb)
++        {
++            var font = UENativeFonts.Of(UENativeFonts.Create("Times New Roman", Px(size)));
++            int w = font.Width(text) + 4, h = font.LineHeight + 2;
++            byte[] a = font.Smooth(text, -2, w, h);
++            var s = SDL_CreateSurface(w, h, SDL_PixelFormat.SDL_PIXELFORMAT_ARGB8888);
++            if (s == null) return;
++            for (int shadow = 1; shadow >= 0; shadow--)
++            {
++                for (int j = 0; j < h; j++)
++                {
++                    uint* row = (uint*)(s->pixels + j * s->pitch);
++                    for (int i = 0; i < w; i++) row[i] = (uint)a[j * w + i] << 24 | (shadow == 1 ? 0 : rgb);
++                }
++                int o = shadow * Math.Max(1, Px(1.5));
++                var d = new SDL_Rect { x = _ox + Px(x) - w / 2 + o, y = Px(y) + o, w = w, h = h };
++                SDL_BlitSurface(s, null, _screen, &d);
++            }
++            SDL_DestroySurface(s);
++        }
++
++        const uint Gold = 0xf2c84b, White = 0xffffff, Dim = 0x8890b0;
++
++        static void Button(string text, double y, bool focused)
++        {
++            const double w = 230, h = 46;
++            Put(Help(focused ? "buttonDown.bmp" : "buttonUp.bmp"), 320 - w / 2, y, w, h);
++            if (focused) Frame(320 - w / 2, y, w, h, Gold);
++            Write(text, 320, y + 10, 24, focused ? Gold : White);
++        }
++
++        static void Draw(Page page, int focus, int newSlot)
++        {
++            _screen = SDL_GetWindowSurface(_window);
++            if (_screen == null) throw new InvalidOperationException("start menu: " + SDL_GetError());
++            _u = _screen->h / 480.0;
++            _ox = (_screen->w - Px(640)) / 2;
++            SDL_FillSurfaceRect(_screen, null, 0);
++            // the dialog's background (480 x 412), its edge columns drawn out to the sides
++            var bg = Help("Background.bmp");
++            if (bg != null)
++            {
++                int bw = Px(560), left = (_screen->w - bw) / 2;
++                for (int side = 0; side < 2 && left > 0; side++)
++                {
++                    var from = new SDL_Rect { x = side == 0 ? 0 : bg->w - 1, y = 0, w = 1, h = bg->h };
++                    var to = new SDL_Rect { x = side == 0 ? 0 : left + bw, y = 0, w = _screen->w - left - bw, h = _screen->h };
++                    SDL_BlitSurfaceScaled(bg, &from, _screen, &to, SDL_ScaleMode.SDL_SCALEMODE_NEAREST);
++                }
++                var d = new SDL_Rect { x = left, y = 0, w = bw, h = _screen->h };
++                SDL_BlitSurfaceScaled(bg, null, _screen, &d, SDL_ScaleMode.SDL_SCALEMODE_LINEAR);
++            }
++            switch (page)
++            {
++                case Page.Main:
++                    Button(Text("Startup", "IDDIALOG_FrontEndPageMainMenu", "IDC_NewGame", "New Game"), 252, focus == 0);
++                    Button(Text("Startup", "IDDIALOG_FrontEndPageMainMenu", "IDC_LoadGame", "Load Game"), 318, focus == 1);
++                    Button(Menu("Main_Menu_0000", "Exit"), 384, focus == 2);
++                    break;
++                case Page.New:
++                case Page.Load:
++                    SlotPage(page == Page.New ? "IDDIALOG_FrontEndPageNewGame" : "IDDIALOG_FrontEndPageLoadGame", page == Page.New, focus);
++                    break;
++                case Page.Replace:
++                    Write(Menu("Select_Game_0002", "Replace Game"), 320, 218, 26, Gold);
++                    Write(Menu("Select_Game_0001", "Are you sure you want to replace this game?"), 320, 258, 20, White);
++                    Write(Label("IDDIALOG_FrontEndPageNewGame", newSlot), 320, 286, 20, Dim);
++                    Button(Menu("Main_Menu_0001", "Yes"), 324, focus == 0);
++                    Button(Menu("Main_Menu_0009", "No"), 390, focus == 1);
++                    break;
++            }
++            SDL_UpdateWindowSurface(_window);
++        }
++
++        static string Label(string section, int slot) =>
++            $"{slot} - {(Used(slot) ? Text("Startup", section, "IDC_SlotUsed", "Used") : Text("Startup", section, "IDC_SlotEmpty", "Empty"))}";
++
++        static void SlotPage(string section, bool all, int focus)
++        {
++            Write(section.EndsWith("NewGame", StringComparison.Ordinal) ? Text("Startup", section, "IDC_Title", "New Game")
++                : Text("Startup", "IDDIALOG_FrontEndPageMainMenu", "IDC_LoadGame", "Load Game"), 320, 196, 24, Gold);
++            const double w = 124, h = 94, gap = 34;
++            for (int n = 1; n <= Slots; n++)
++            {
++                double x = 320 + ((n - 1) % 3 - 1) * (w + gap) - w / 2, y = 230 + (n - 1) / 3 * 126;
++                bool on = focus == n - 1, used = Used(n);
++                Put(Help(on ? "buttonThumbUp.bmp" : "buttonThumbDown.bmp"), x, y, w, h);
++                if (used) Put(Image(Path.Combine(Dir(n), "Save0.bmp")), x + 8, y + 6, w - 16, h - 12);
++                if (on) Frame(x, y, w, h, Gold);
++                Write(Label(section, n), x + w / 2, y + h + 4, 18, on ? Gold : used || all ? White : Dim);
++            }
++        }
++    }
++}

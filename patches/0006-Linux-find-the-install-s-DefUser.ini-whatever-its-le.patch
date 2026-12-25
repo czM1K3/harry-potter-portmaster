@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hp1-port <hp1-port@localhost>
+Date: Sat, 26 Dec 2026 00:04:35 +0100
+Subject: [PATCH] Linux: find the install's DefUser.ini whatever its letter
+ case
+
+The HP3 disc names it "defuser.ini". On a case-sensitive file system the user ini was silently
+missing: no key bindings (no walking, looking or menu) and none of its other settings.
+---
+ HP1.Core/Runtime/World/UEGameEngineNatives.cs      |  2 +-
+ HP1.Core/Runtime/World/UELevelRuntime.Bootstrap.cs | 12 ++++++++++--
+ 2 files changed, 11 insertions(+), 3 deletions(-)
+
+diff --git a/HP1.Core/Runtime/World/UEGameEngineNatives.cs b/HP1.Core/Runtime/World/UEGameEngineNatives.cs
+index 886a2ab..657b971 100644
+--- a/HP1.Core/Runtime/World/UEGameEngineNatives.cs
++++ b/HP1.Core/Runtime/World/UEGameEngineNatives.cs
+@@ -431,7 +431,7 @@ namespace HP1.UEScript
+             // user ini, whose template in the install is DefUser.ini
+             // ([DefaultPlayer] Class=Harrypotter.harry). Without it the second
+             // step, Engine.Playerpawn, would give the wrong SpawnClass.
+-            string userIni = Path.Combine(UELevelRuntime.SystemDirOfDefaultIni(defaultIni), "DefUser.ini");
++            string userIni = UELevelRuntime.UserIniPath(UELevelRuntime.SystemDirOfDefaultIni(defaultIni));
+             _userIni = File.Exists(userIni) ? new IniFile(userIni) : null;
+             _skeletalMeshes = skeletalMeshes;
+             // system dir (fonts live in the .u packages there); the shipped
+diff --git a/HP1.Core/Runtime/World/UELevelRuntime.Bootstrap.cs b/HP1.Core/Runtime/World/UELevelRuntime.Bootstrap.cs
+index 7cf4163..9af70c2 100644
+--- a/HP1.Core/Runtime/World/UELevelRuntime.Bootstrap.cs
++++ b/HP1.Core/Runtime/World/UELevelRuntime.Bootstrap.cs
+@@ -135,10 +135,18 @@ namespace HP1.UEScript
+                 ? System.IO.Path.GetDirectoryName(dir) : dir;
+         }
+ 
++        // The install's DefUser.ini, whatever its letter case (the HP3 disc has "defuser.ini": without its section [Engine.Input]
++        // no key does anything on a case-sensitive file system). The shipped spelling when there is no such file.
++        public static string UserIniPath(string systemDir)
++        {
++            string path = System.IO.Path.Combine(systemDir, "DefUser.ini");
++            return UEInstallPath.File(path) ?? path;
++        }
++
+         public static (UEIniFile System, UEIniFile User) InstallInis(string systemDir)
+         {
+             string defaultIni = DefaultIniPath(systemDir);
+-            string userIni = System.IO.Path.Combine(systemDir, "DefUser.ini");
++            string userIni = UserIniPath(systemDir);
+             return (new UEIniFile(defaultIni),
+                     System.IO.File.Exists(userIni) ? new UEIniFile(userIni) : null);
+         }
+@@ -268,7 +276,7 @@ namespace HP1.UEScript
+         // point; a second one just for UEConfig is one a frontend could forget to call.
+         public void LoadInputBindingsFromInstall(string systemDir)
+         {
+-            string userIni = System.IO.Path.Combine(systemDir, "DefUser.ini");
++            string userIni = UserIniPath(systemDir);
+             if (!System.IO.File.Exists(userIni))
+                 throw new System.IO.FileNotFoundException(
+                     "DefUser.ini missing: input bindings have no source", userIni);

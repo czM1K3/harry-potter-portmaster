@@ -1,0 +1,35 @@
+{
+    "version": 4,
+    "name": "hp3.zip",
+    "items": [
+        "Harry Potter and the Prisoner of Azkaban.sh",
+        "hp3"
+    ],
+    "items_opt": [],
+    "attr": {
+        "title": "Harry Potter and the Prisoner of Azkaban",
+        "porter": [],
+        "desc": "The 2004 PC adventure of Harry, Ron and Hermione's third year at Hogwarts, running natively on HPEngine, an open-source replacement for the game's engine. Needs the files of the original PC game and a device with a Vulkan driver.",
+        "desc_md": null,
+        "inst": "Copy the Animations, Help, Maps, Movies, Music, Sounds, StaticMeshes, System and Textures folders of your installed PC game into ports/hp3/gamedata.",
+        "inst_md": null,
+        "genres": [
+            "adventure",
+            "action"
+        ],
+        "image": {},
+        "rtr": false,
+        "exp": true,
+        "runtime": [],
+        "store": [],
+        "availability": "paid",
+        "reqs": [
+            "vulkan",
+            "2gb"
+        ],
+        "arch": [
+            "aarch64"
+        ],
+        "min_glibc": "2.34"
+    }
+}

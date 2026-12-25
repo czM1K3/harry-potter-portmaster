@@ -1,0 +1,177 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hp1-port <hp1-port@localhost>
+Date: Fri, 25 Dec 2026 23:21:14 +0100
+Subject: [PATCH] HP3 on GPUs without block compression or clip distance (Mali
+ Bifrost)
+
+UE2GpuDevice takes the device from SdlRenderer.CreateDevice, so the optional
+Vulkan features are not demanded, and clips at the depth bounds there. Where the
+GPU has no BC formats the DXT textures are decoded on the CPU at their upload.
+HP3_MAX_TEXTURE=<side> leaves out the mips above that side (decoded textures are
+four to eight times their DXT size).
+---
+ hpengine/Hp3/UE2BlockDecoder.cs | 94 +++++++++++++++++++++++++++++++++
+ hpengine/Hp3/UE2GpuDevice.cs    | 12 ++++-
+ hpengine/SdlRenderer.cs         |  2 +-
+ 3 files changed, 106 insertions(+), 2 deletions(-)
+ create mode 100644 hpengine/Hp3/UE2BlockDecoder.cs
+
+diff --git a/hpengine/Hp3/UE2BlockDecoder.cs b/hpengine/Hp3/UE2BlockDecoder.cs
+new file mode 100644
+index 0000000..46a9af5
+--- /dev/null
++++ b/hpengine/Hp3/UE2BlockDecoder.cs
+@@ -0,0 +1,94 @@
++// PORT (PortMaster): DXT1 / DXT3 / DXT5 decoded to B8G8R8A8 for a GPU without BC formats (Arm Mali, Adreno and other mobile
++// chips under Vulkan). UE2GpuDevice.UploadNow uses it only when the device refuses the texture's own format.
++using System;
++using System.Threading.Tasks;
++using HP1.UEScript.Render;
++using HP1.Core;
++using HP1.UEScript;
++
++namespace HPEngine.Hp3
++{
++    static class UE2BlockDecoder
++    {
++        // The largest side of a decoded texture (0: as it is). A decoded texture takes 4 to 8 times the memory; one with a mip
++        // chain starts from the first level that fits, one without (menus, fonts) keeps its size. HP3_MAX_TEXTURE.
++        static readonly int MaxSide = int.TryParse(Environment.GetEnvironmentVariable("HP3_MAX_TEXTURE"), out int v) ? v : 0;
++
++        public static UE2TextureImage Decode(UE2TextureImage img)
++        {
++            int levels = img.Mips.Length / img.Faces, skip = 0;
++            while (MaxSide > 0 && skip < levels - 1 && Math.Max(img.Width, img.Height) >> skip > MaxSide) skip++;
++            int keep = levels - skip;
++            var mips = new byte[keep * img.Faces][];
++            for (int f = 0; f < img.Faces; f++)
++                for (int l = 0; l < keep; l++)
++                    mips[f * keep + l] = Mip(img.D3DFormat, img.Mips[f * levels + skip + l],
++                        Math.Max(1, img.Width >> (skip + l)), Math.Max(1, img.Height >> (skip + l)));
++            return new UE2TextureImage
++            {
++                D3DFormat = UE2TextureData.D3DFMT_A8R8G8B8, Faces = img.Faces, Mips = mips,
++                Width = Math.Max(1, img.Width >> skip), Height = Math.Max(1, img.Height >> skip),
++            };
++        }
++
++        static byte[] Mip(int format, byte[] d, int w, int h)
++        {
++            var o = new byte[w * h * 4];
++            int rows = (h + 3) / 4;
++            if (w * h < 128 * 128) for (int by = 0; by < rows; by++) Row(format, d, o, w, h, by);
++            else Parallel.For(0, rows, by => Row(format, d, o, w, h, by));
++            return o;
++        }
++
++        static void Row(int format, byte[] d, byte[] o, int w, int h, int by)
++        {
++            bool dxt1 = format == UE2TextureData.D3DFMT_DXT1, dxt5 = format == UE2TextureData.D3DFMT_DXT5;
++            int size = dxt1 ? 8 : 16, columns = (w + 3) / 4, p = by * columns * size;
++            Span<uint> colour = stackalloc uint[4];
++            Span<byte> alpha = stackalloc byte[8];
++            for (int bx = 0; bx < columns; bx++, p += size)
++            {
++                if (p + size > d.Length) return;
++                int c = p + size - 8;
++                int c0 = d[c] | d[c + 1] << 8, c1 = d[c + 2] | d[c + 3] << 8;
++                colour[0] = Rgb(c0); colour[1] = Rgb(c1);
++                if (!dxt1 || c0 > c1) { colour[2] = Mix(colour[0], colour[1], 2, 1, 3); colour[3] = Mix(colour[0], colour[1], 1, 2, 3); }
++                else { colour[2] = Mix(colour[0], colour[1], 1, 1, 2); colour[3] = 0; }
++                ulong abits = 0;
++                if (dxt5)
++                {
++                    int a0 = d[p], a1 = d[p + 1];
++                    alpha[0] = (byte)a0; alpha[1] = (byte)a1;
++                    if (a0 > a1) for (int i = 2; i < 8; i++) alpha[i] = (byte)(((8 - i) * a0 + (i - 1) * a1) / 7);
++                    else { for (int i = 2; i < 6; i++) alpha[i] = (byte)(((6 - i) * a0 + (i - 1) * a1) / 5); alpha[6] = 0; alpha[7] = 255; }
++                    for (int i = 0; i < 6; i++) abits |= (ulong)d[p + 2 + i] << (8 * i);
++                }
++                else if (!dxt1) for (int i = 0; i < 8; i++) abits |= (ulong)d[p + i] << (8 * i);
++                uint cbits = (uint)(d[c + 4] | d[c + 5] << 8 | d[c + 6] << 16 | d[c + 7] << 24);
++                int tw = Math.Min(4, w - bx * 4), th = Math.Min(4, h - by * 4);
++                for (int y = 0; y < th; y++)
++                    for (int x = 0; x < tw; x++)
++                    {
++                        int t = y * 4 + x;
++                        uint v = colour[(int)(cbits >> (2 * t) & 3)];
++                        if (dxt5) v = v & 0xffffffu | (uint)alpha[(int)(abits >> (3 * t) & 7)] << 24;
++                        else if (!dxt1) v = v & 0xffffffu | (uint)(abits >> (4 * t) & 15) * 17 << 24;
++                        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(o.AsSpan(((by * 4 + y) * w + bx * 4 + x) * 4), v);
++                    }
++            }
++        }
++
++        // 5:6:5 -> 0xAARRGGBB (B, G, R, A in memory)
++        static uint Rgb(int v)
++        {
++            uint r = (uint)(v >> 11 & 31), g = (uint)(v >> 5 & 63), b = (uint)(v & 31);
++            return (r << 3 | r >> 2) << 16 | (g << 2 | g >> 4) << 8 | (b << 3 | b >> 2) | 0xff000000u;
++        }
++        static uint Mix(uint a, uint b, uint wa, uint wb, uint div)
++        {
++            uint m = 0xff000000u;
++            for (int sh = 0; sh < 24; sh += 8) m |= ((a >> sh & 0xff) * wa + (b >> sh & 0xff) * wb) / div << sh;
++            return m;
++        }
++    }
++}
+diff --git a/hpengine/Hp3/UE2GpuDevice.cs b/hpengine/Hp3/UE2GpuDevice.cs
+index c03543d..9d6fb8d 100644
+--- a/hpengine/Hp3/UE2GpuDevice.cs
++++ b/hpengine/Hp3/UE2GpuDevice.cs
+@@ -170,7 +170,7 @@ namespace HPEngine.Hp3
+         // view); false for a game frame, where a texture without pixels and a draw without a view are refused.
+         public static UE2GpuDevice Create(int w, int h, Func<object, UE2TextureImage> textures, bool standIns)
+         {
+-            var dev = SDL_CreateGPUDevice(Shaders.Supported, false, (byte*)null);
++            var dev = Renderer.CreateDevice();   // PORT: Mali Bifrost
+             if (dev == null) { Error = "SDL_CreateGPUDevice: " + SDL_GetError(); return null; }
+             return new UE2GpuDevice(dev, w, h, textures, standIns);
+         }
+@@ -361,8 +361,16 @@ namespace HPEngine.Hp3
+             string kind = what is not null && what.StartsWith("nativetext(", StringComparison.Ordinal) ? "text lines" : "texture uploads";   // UE2NativeTextChunk.ToString
+             try { return UploadNow(img, f, cube); } finally { if (what != "") HPEngine.PlayBudget.WindowFirst(kind, 1, System.Diagnostics.Stopwatch.GetElapsedTime(up0).TotalMilliseconds, what ?? $"{img.Width}x{img.Height} fmt {img.D3DFormat}"); }
+         }
++        bool? _hasBlocks;
++        bool HasBlocks => _hasBlocks ??= SDL_GPUTextureSupportsFormat(_dev, SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_BC3_RGBA_UNORM, SDL_GPUTextureType.SDL_GPU_TEXTURETYPE_2D, SDL_GPUTextureUsageFlags.SDL_GPU_TEXTUREUSAGE_SAMPLER);
+         SDL_GPUTexture* UploadNow(UE2TextureImage img, SDL_GPUTextureFormat f, bool cube)
+         {
++            // PORT: no BC formats on mobile GPUs: decoded here
++            if (img.D3DFormat != UE2TextureData.D3DFMT_A8R8G8B8 && !HasBlocks)
++            {
++                img = UE2BlockDecoder.Decode(img);
++                f = Fmt(img.D3DFormat);
++            }
+             if (!SDL_GPUTextureSupportsFormat(_dev, f, cube ? SDL_GPUTextureType.SDL_GPU_TEXTURETYPE_CUBE : SDL_GPUTextureType.SDL_GPU_TEXTURETYPE_2D, SDL_GPUTextureUsageFlags.SDL_GPU_TEXTUREUSAGE_SAMPLER))
+                 throw new NotSupportedException($"the GPU has no {f}{(cube ? " cube" : "")}");
+             int levels = img.Mips.Length / img.Faces;
+@@ -577,6 +585,7 @@ namespace HPEngine.Hp3
+                     // what one step moves is the D3D8 driver's, not in HP3's binaries. NOT ORIGINAL, device-defined (DECISIONS
+                     // 2026-12-22 "HP3 ZBIAS step"): ZBiasStep depth units a step. One unit a step lost a projector batch's
+                     // shadow to the floor under it in whole frames (the two are transformed on different float paths).
++                    enable_depth_clip = Renderer.DepthClip,   // PORT
+                     enable_depth_bias = zbias != 0,
+                     depth_bias_constant_factor = -zbias * ZBiasStep,
+                 },
+@@ -1558,6 +1567,7 @@ namespace HPEngine.Hp3
+                     vertex_shader = _gammaVs,
+                     fragment_shader = _gammaFs,
+                     primitive_type = SDL_GPUPrimitiveType.SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
++                    rasterizer_state = new SDL_GPURasterizerState { enable_depth_clip = Renderer.DepthClip },   // PORT
+                     target_info = new SDL_GPUGraphicsPipelineTargetInfo { color_target_descriptions = &ctd, num_color_targets = 1 },
+                 };
+                 p = (nint)SDL_CreateGPUGraphicsPipeline(_dev, &ci);
+diff --git a/hpengine/SdlRenderer.cs b/hpengine/SdlRenderer.cs
+index a9cf102..a19ba40 100644
+--- a/hpengine/SdlRenderer.cs
++++ b/hpengine/SdlRenderer.cs
+@@ -79,7 +79,7 @@ namespace HPEngine
+         // draws, so on Linux arm64 those features are not asked for, and the pipelines clip at the depth bounds, as Direct3D 7
+         // did (DepthClip).
+         public static readonly bool DepthClip = OperatingSystem.IsLinux() && RuntimeInformation.ProcessArchitecture == Architecture.Arm64;
+-        static SDL_GPUDevice* CreateDevice()
++        internal static SDL_GPUDevice* CreateDevice()
+         {
+             if (!DepthClip) return SDL_CreateGPUDevice(Shaders.Supported, false, (byte*)null);
+             var props = SDL_CreateProperties();

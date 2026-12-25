@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds the PortMaster package: dist/hp1.zip. Needs git, docker, python3 and a network connection.
+# Builds the PortMaster packages: dist/hp1.zip, dist/hp2.zip, dist/hp3.zip. Needs git, docker, python3 and a network connection.
 #
 #   ./build.sh            copy the hpengine submodule to work/hpengine, apply patches/, build, package
 #   ./build.sh --dev      build work/hpengine as it is now (your edits); commit there and run
@@ -40,25 +40,41 @@ docker run --rm -u "$(id -u):$(id -g)" -v "$ROOT/work:/w" -v "$STAGE:/out" -w /w
     "$DOTNET_IMAGE" \
     dotnet publish hpengine/HPEngine.csproj -c Release -r linux-arm64 --self-contained true \
         -p:DebugType=none -p:DebugSymbols=false -p:PathMap=/w/hpengine=/_/ -p:SatelliteResourceLanguages=en \
-        -o /out/hp1/engine -nologo -v q > work/publish.log 2>&1 || { tail -40 work/publish.log; exit 1; }
+        -o /out/engine -nologo -v q > work/publish.log 2>&1 || { tail -40 work/publish.log; exit 1; }
 
-echo "== package"
+echo "== packages"
 # Diagnostics-only parts of the .NET runtime (debugger, crash dumps, tracing).
-for f in libmscordaccore.so libmscordbi.so libcoreclrtraceptprovider.so createdump; do rm -f "$STAGE/hp1/engine/$f"; done
-cp -r port/. "$STAGE/"
-mkdir -p "$STAGE/hp1/licenses/hpengine-patches"
-cp $SRC/LICENSE "$STAGE/hp1/licenses/LICENSE.HPEngine.txt"
-cp $SRC/THIRD_PARTY_NOTICES.md "$STAGE/hp1/licenses/THIRD_PARTY_NOTICES.HPEngine.md"
-cp patches/*.patch "$STAGE/hp1/licenses/hpengine-patches/"
-echo "Applied to $(git config -f .gitmodules submodule.hpengine.url) at commit $(git -C $SRC merge-base HEAD "$COMMIT")" \
-    > "$STAGE/hp1/licenses/hpengine-patches/UPSTREAM.txt"
-chmod +x "$STAGE"/*.sh "$STAGE/hp1/engine/HPEngine"
-python3 -m json.tool "$STAGE/hp1/port.json" > /dev/null
-# No game files in the package, ever.
-if find "$STAGE" -type f | grep -iE '\.(u|unr|utx|uax|umx|int|usa)$'; then echo "game files in the package" >&2; exit 1; fi
+for f in libmscordaccore.so libmscordbi.so libcoreclrtraceptprovider.so createdump; do rm -f "$STAGE/engine/$f"; done
+chmod +x "$STAGE/engine/HPEngine"
+# Each package is complete by itself: package/<id>/<title>.sh and package/<id>/<id>/ with its own engine (the same files,
+# hard-linked here).
+package() {
+    local id=$1 out="$STAGE/$1" script
+    mkdir -p "$out"
+    cp -r "port/$id" "$out/$id"
+    rm "$out/$id/game.sh"
+    cp -al "$STAGE/engine" "$out/$id/engine"
+    script=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["items"][0])' "port/$id/port.json")
+    # The launch script: port/launch.sh.in with the game's own part (port/<id>/game.sh) in it.
+    sed -e "/^#@GAME@\$/{r port/$id/game.sh
+d}" port/launch.sh.in | sed -e "s/@ID@/$id/g" -e "s/@SCRIPT@/$script/g" > "$out/$script"
+    bash -n "$out/$script"
+    chmod 755 "$out/$script"
+    mkdir -p "$out/$id/licenses/hpengine-patches"
+    cp $SRC/LICENSE "$out/$id/licenses/LICENSE.HPEngine.txt"
+    cp $SRC/THIRD_PARTY_NOTICES.md "$out/$id/licenses/THIRD_PARTY_NOTICES.HPEngine.md"
+    cp patches/*.patch "$out/$id/licenses/hpengine-patches/"
+    echo "Applied to $(git config -f .gitmodules submodule.hpengine.url) at commit $(git -C $SRC merge-base HEAD "$COMMIT")" \
+        > "$out/$id/licenses/hpengine-patches/UPSTREAM.txt"
+    # No game files in the package, ever.
+    if find "$out" -type f | grep -iE '\.(u|unr|utx|uax|umx|usx|ukx|int|usa|bik|ogg|bmp)$'; then echo "game files in the package" >&2; return 1; fi
+    python3 scripts/zip.py "$out" "dist/$id.zip"
+}
+pids=(); for id in hp1 hp2 hp3; do package $id & pids+=($!); done
+for p in "${pids[@]}"; do wait "$p"; done
+rm -rf "$STAGE/engine"
 
-# The previous package's staging folder is replaced only after a good build.
-python3 scripts/zip.py "$STAGE" dist/hp1.zip
+# The previous staging folder is replaced only after a good build.
 mkdir -p work/old && { [ ! -d work/package ] || mv work/package "work/old/$(date +%s)"; } && mv "$STAGE" work/package && chmod 755 work/package
 rm -rf "$ROOT/work/old"
-ls -la dist/hp1.zip; sha256sum dist/hp1.zip
+ls -la dist/*.zip; sha256sum dist/*.zip

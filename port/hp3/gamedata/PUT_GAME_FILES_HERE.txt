@@ -1,0 +1,1 @@
+Copy the Animations, Help, Maps, Movies, Music, Sounds, StaticMeshes, System and Textures folders of your installed PC game here.

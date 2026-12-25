@@ -1,0 +1,255 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hp1-port <hp1-port@localhost>
+Date: Fri, 25 Dec 2026 23:21:14 +0100
+Subject: [PATCH] HP3: indexed draws instead of the per-frame vertex gather
+
+A cached draw reads its vertex cache entry through the draw's own index list; a
+per-draw draw writes each vertex of its index range once. The gather buffers held
+every drawn triangle's vertices at 184 bytes each, once per frame in flight, and
+SDL takes GPU memory in 64 MB blocks: a 2 GB handheld ran out of memory. On an
+S922X the castle hub went from 7 to 15 logic ticks per second and from 15.5 to
+6.5 ms per drawn frame. HP3_VCACHE_INDEXED=0 selects the gather again; on a
+desktop GPU both give the same frames up to rounding.
+---
+ hpengine/Hp3/UE2GpuDevice.cs | 79 +++++++++++++++++++++++++-----------
+ 1 file changed, 55 insertions(+), 24 deletions(-)
+
+diff --git a/hpengine/Hp3/UE2GpuDevice.cs b/hpengine/Hp3/UE2GpuDevice.cs
+index 9d6fb8d..061efd2 100644
+--- a/hpengine/Hp3/UE2GpuDevice.cs
++++ b/hpengine/Hp3/UE2GpuDevice.cs
+@@ -79,6 +79,7 @@ namespace HPEngine.Hp3
+             public bool Canvas;                                                  // a canvas draw (FCanvasUtil's stream: HUD, GUI, movies)
+             public int SX, SY, SW, SH;                                           // a shadow projector's scissor (SW 0: none), see ProjectorScissor
+             public VEntry Cache; public int IOff, GOff, GChunk;                  // a cached draw (VOff -1): its stream set's vertices, its first index in _idx, its first vertex in its gather buffer, that buffer (EndFrame)
++            public bool Idx; public int VCount;                                  // drawn through the index buffer from IOff (IndexedDraws); a per-draw draw's vertices in the frame's vertex buffer
+             public int LBuf = -1, LOff;                                          // a cached draw drawn from the list cache: its list buffer, its first vertex there (ListDraw)
+             public bool Drawn => VOff >= 0 || Cache != null;                     // a draw (else a Clear)
+         }
+@@ -116,7 +117,7 @@ namespace HPEngine.Hp3
+             var p = _pendingPool[_rented++];
+             p.VOff = -1; p.Count = 0; p.Pipe = 0; Array.Clear(p.Tex); Array.Clear(p.Smp);
+             p.World = p.View = p.Proj = null; p.DebugCamera = false; p.ClearFlags = 0; p.ClearColor = 0; p.ClearZ = 0; p.Target = null; p.Canvas = false; p.SW = 0; p.LBuf = -1;
+-            p.Cache = null; p.IOff = 0;
++            p.Cache = null; p.IOff = 0; p.Idx = false; p.VCount = 0;
+             return p;
+         }
+         // The frame's expanded vertices, the draws' in order: written straight into the mapped upload buffer _vtb (render
+@@ -1072,17 +1073,26 @@ namespace HPEngine.Hp3
+                 case -1: return false;
+                 case 1:
+                     if ((long)len * VFloats * 4 > GatherLimit) break;   // more than one gather buffer holds: per-draw path
+-                    if (ListDraw(e, vtx, len, p)) return true;
++                    if (!IndexedDraws && ListDraw(e, vtx, len, p)) return true;
+                     if (_idx.Length < _idxUsed + len) Array.Resize(ref _idx, Math.Max(_idxUsed + len, 2 * _idx.Length));
+                     Array.Copy(vtx, 0, _idx, _idxUsed, len);
+-                    p.Cache = e; p.IOff = _idxUsed; p.Count = len; _idxUsed += len;
++                    p.Cache = e; p.IOff = _idxUsed; p.Count = len; p.Idx = IndexedDraws; _idxUsed += len;
+                     return true;
+             }
+ 
+             // the draw's vertices at the end of the frame's buffer (kept only when the draw is not refused)
+-            VertexRoom(_vertsUsed + len * VFloats);
++            // (IndexedDraws: the vertices of the draw's index range, when they are fewer than its list, and the list as indices)
++            int vmin = 0, nv = len; bool idxd = false;
++            if (IndexedDraws && len > 0)
++            {
++                vmin = int.MaxValue; int vmax = int.MinValue;
++                for (int i = 0; i < len; i++) { int v = vtx[i]; if (v < vmin) vmin = v; if (v > vmax) vmax = v; }
++                idxd = vmin >= 0 && (long)vmax - vmin + 1 < len;
++                if (idxd) nv = vmax - vmin + 1;
++            }
++            VertexRoom(_vertsUsed + nv * VFloats);
+             float* verts = _verts + _vertsUsed;
+-            for (int i = 0; i < len; i++) VertexStart.CopyTo(new Span<float>(verts + i * VFloats, VFloats));
++            for (int i = 0; i < nv; i++) VertexStart.CopyTo(new Span<float>(verts + i * VFloats, VFloats));
+             foreach (var st in s.Streams)
+             {
+                 float[] d = StreamData(st, out _);
+@@ -1092,16 +1102,22 @@ namespace HPEngine.Hp3
+                 // the components' destinations, decided once per stream (the first one the per-vertex walk would refuse ends it
+                 // at the first vertex in range, with the same reason)
+                 string bad = Destinations(st.Components, out int nc);
+-                for (int i = 0; i < len; i++)
++                for (int i = 0; i < nv; i++)
+                 {
+-                    int b = vtx[i] * sf;
+-                    if (b < 0 || b + sf > d.Length) { why = $"vertex {vtx[i]} past stream {st.Kind}"; return false; }
++                    int at = idxd ? vmin + i : vtx[i], b = at * sf;
++                    if (b < 0 || b + sf > d.Length) { why = $"vertex {at} past stream {st.Kind}"; return false; }
+                     if (bad is not null) { why = bad; return false; }
+                     PutVertex(verts + i * VFloats, d, b, nc, _cDst, _cType);
+                 }
+             }
+-            p.Count = len;
+-            p.VOff = _vertsUsed; _vertsUsed += len * VFloats;
++            if (idxd)
++            {
++                if (_idx.Length < _idxUsed + len) Array.Resize(ref _idx, Math.Max(_idxUsed + len, 2 * _idx.Length));
++                for (int i = 0; i < len; i++) _idx[_idxUsed + i] = vtx[i] - vmin;
++                p.Idx = true; p.IOff = _idxUsed; _idxUsed += len;
++            }
++            p.Count = len; p.VCount = nv;
++            p.VOff = _vertsUsed; _vertsUsed += nv * VFloats;
+             return true;
+         }
+ 
+@@ -1141,7 +1157,7 @@ namespace HPEngine.Hp3
+             }
+         }
+         // The draw's i-th vertex in list order, VFloats floats (a cached draw's through its index list)
+-        float* Vert(Pending p, int i) => p.Cache is { } c ? c.Cpu + (long)_idx[p.IOff + i] * VFloats : _verts + p.VOff + (long)i * VFloats;
++        float* Vert(Pending p, int i) => p.Cache is { } c ? c.Cpu + (long)_idx[p.IOff + i] * VFloats : _verts + p.VOff + (long)(p.Idx ? _idx[p.IOff + i] : i) * VFloats;
+ 
+         // The vertex cache (render scheduling only, CLAUDE.md §1; DECISIONS 2026-12-21 "HP3 executor GPU vertex cache"): a draw
+         // whose every stream is a cached one (a cache id, data unchanged since its first upload) takes its vertices from the
+@@ -1225,7 +1241,7 @@ namespace HPEngine.Hp3
+             VertexRoom(_vertsUsed + len * VFloats);
+             float* verts = _verts + _vertsUsed;
+             for (int i = 0; i < len; i++) Buffer.MemoryCopy(e.Cpu + (long)vtx[i] * VFloats, verts + (long)i * VFloats, VFloats * 4, VFloats * 4);
+-            p.Count = len; p.VOff = _vertsUsed; _vertsUsed += len * VFloats;
++            p.Count = p.VCount = len; p.VOff = _vertsUsed; _vertsUsed += len * VFloats;
+             _listFrame += bytes;
+             VStat[(int)VS.ListCopy]++;
+             if (keep)
+@@ -1265,6 +1281,7 @@ namespace HPEngine.Hp3
+         }
+         // HP3_VCACHE_BUDGET=<bytes> (a test hook, inert unset): another VCacheBudget, so that the least recently used entries are
+         // released every frame (vcache_campaign.sh: the eviction path executes)
++        static readonly bool VCacheOff = Environment.GetEnvironmentVariable("HP3_VCACHE") == "0";
+         static readonly long VCacheBudget = long.TryParse(Environment.GetEnvironmentVariable("HP3_VCACHE_BUDGET"), out long vb) && vb > 0 ? vb : 384L << 20;
+         const int VCacheAge = 1800;
+         readonly Dictionary<object, List<VEntry>> _vcache = new(ReferenceEqualityComparer.Instance);   // by the first stream's cache id
+@@ -1275,6 +1292,12 @@ namespace HPEngine.Hp3
+         // lavapipe has exactly that): an entry and a gather buffer (EndFrame) stay within it; a cached draw whose list would
+         // not fit one gather buffer takes the per-draw path.
+         const long GatherLimit = 1L << 27;
++        // Indexed draws (render scheduling only: the same vertices in the same order reach the rasterizer): a cached draw reads
++        // its entry's buffer as the vertex buffer through the draw's own index list, and a per-draw draw writes each vertex of
++        // its index range once. No gather buffers, no list buffers and far fewer expanded vertices per frame: on a handheld
++        // that shares 2 GB between processor and GPU the gather buffers alone (each held once per frame in flight) ran the
++        // machine out of memory. HP3_VCACHE_INDEXED=0: the gather and the list cache instead.
++        static readonly bool IndexedDraws = Environment.GetEnvironmentVariable("HP3_VCACHE_INDEXED") != "0";
+         float[][] _sd = new float[8][];   // the draw's streams' data (reused)
+         // NOT ORIGINAL bookkeeping of the frontend: arrays rewritten in place between frames (UE2Interp's slot buffers): never kept
+         public Func<float[], bool> Volatile;
+@@ -1285,7 +1308,7 @@ namespace HPEngine.Hp3
+             e = null; why = null;
+             var sts = s.Streams;
+             int ns = sts.Length;
+-            if (len == 0 || ns == 0 || _gather == null) return 0;
++            if (len == 0 || ns == 0 || _gather == null && !(IndexedDraws && !VCacheOff)) return 0;
+             int vmin = int.MaxValue, vmax = int.MinValue;
+             for (int i = 0; i < len; i++) { int v = vtx[i]; if (v < vmin) vmin = v; if (v > vmax) vmax = v; }
+             if (vmin < 0) return 0;
+@@ -1351,7 +1374,7 @@ namespace HPEngine.Hp3
+                 Destinations(st.Components, out int nc);
+                 for (int v = 0; v < nv; v++) PutVertex(cpu + (long)v * VFloats, d, v * sf, nc, _cDst, _cType);
+             }
+-            var bci = new SDL_GPUBufferCreateInfo { usage = SDL_GPUBufferUsageFlags.SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ, size = (uint)bytes };
++            var bci = new SDL_GPUBufferCreateInfo { usage = IndexedDraws ? SDL_GPUBufferUsageFlags.SDL_GPU_BUFFERUSAGE_VERTEX : SDL_GPUBufferUsageFlags.SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ, size = (uint)bytes };
+             e.Gpu = SDL_CreateGPUBuffer(_dev, &bci);
+             if (e.Gpu == null) { why = "GPU vertex cache buffer not created: " + SDL_GetError(); NativeMemory.Free(cpu); return null; }
+             var tci = new SDL_GPUTransferBufferCreateInfo { usage = SDL_GPUTransferBufferUsage.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, size = (uint)bytes };
+@@ -1870,7 +1893,7 @@ namespace HPEngine.Hp3
+                 if (_ib != null) SDL_ReleaseGPUBuffer(_dev, _ib);
+                 if (_itb != null) SDL_ReleaseGPUTransferBuffer(_dev, _itb);
+                 _itb = null; _ibCap = 0;
+-                var bci = new SDL_GPUBufferCreateInfo { usage = SDL_GPUBufferUsageFlags.SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ, size = cap };
++                var bci = new SDL_GPUBufferCreateInfo { usage = IndexedDraws ? SDL_GPUBufferUsageFlags.SDL_GPU_BUFFERUSAGE_INDEX : SDL_GPUBufferUsageFlags.SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ, size = cap };
+                 _ib = SDL_CreateGPUBuffer(_dev, &bci);
+                 if (_ib == null) return "frame index list buffer not created: " + SDL_GetError();
+                 var tci = new SDL_GPUTransferBufferCreateInfo { usage = SDL_GPUTransferBufferUsage.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, size = cap };
+@@ -1891,14 +1914,14 @@ namespace HPEngine.Hp3
+         {
+             debugCamera = _frame.Exists(p => p.DebugCamera);
+             var (dv, dp) = debugCamera ? DebugCamera() : (null, null);
+-            int total = 0; foreach (var p in _frame) if (p.Cache is null) total += p.Count * VFloats * 4;
++            int total = 0; foreach (var p in _frame) if (p.Cache is null) total += p.VCount * VFloats * 4;
+             float* written = _verts;   // the mapped upload buffer (null: no draw this frame mapped it)
+             VertexUnmap();
+             // the cached draws' vertices, in draw order, in the frame's gather buffers (vertex buffers of their own, each bound
+             // whole by a compute pass, so at most GatherLimit bytes: GChunk, GOff), and the gather's dispatches (GatherPlan)
+             var gNeed = new List<long>();
+             foreach (var p in _frame)
+-                if (p.Cache is not null && p.LBuf < 0)
++                if (p.Cache is not null && p.LBuf < 0 && !p.Idx)
+                 {
+                     long bytes = (long)p.Count * VFloats * 4;
+                     if (gNeed.Count == 0 || gNeed[^1] + bytes > GatherLimit) gNeed.Add(0);
+@@ -1914,6 +1937,9 @@ namespace HPEngine.Hp3
+                 foreach (var p in _frame) if (p.Cache is not null && p.LBuf < 0) { Refuse(iwhy); p.Cache = null; }
+                 gNeed.Clear(); _gdisp.Clear();
+             }
++            // the indexed draws' lists into the same buffer
++            bool indexed = IndexedDraws && _idxUsed > 0;
++            if (indexed && IndexUpload() is string xwhy) throw new InvalidOperationException(xwhy);
+             _frame.RemoveAll(p => p.ClearFlags == 0 && !p.Drawn);
+             bool gather = gNeed.Count > 0;
+             // A frame far smaller than the buffers (the frames after a level's precache frame: Adv1Express 265 MB, then a few
+@@ -1956,13 +1982,13 @@ namespace HPEngine.Hp3
+                     _gb[c] = (nint)gb; _gbCap[c] = cap;
+                 }
+             }
+-            if (total > 0 || gather)
++            if (total > 0 || gather || indexed)
+             {
+                 var cp = SDL_BeginGPUCopyPass(cmd);
+                 if (total > 0)
+                 {
+                     int off = 0;
+-                    foreach (var p in _frame) if (p.VOff >= 0) { if (p.VOff != off) throw new InvalidOperationException("frame vertices not contiguous"); off += p.Count * VFloats; }
++                    foreach (var p in _frame) if (p.VOff >= 0) { if (p.VOff != off) throw new InvalidOperationException("frame vertices not contiguous"); off += p.VCount * VFloats; }
+                     if (written == null) throw new InvalidOperationException("frame vertices without a mapped upload buffer");
+                     // the draws' vertices, in draw order from 0 (Vertices wrote them into the mapped upload buffer)
+                     var sl = new SDL_GPUTransferBufferLocation { transfer_buffer = _vtb };
+@@ -1976,7 +2002,7 @@ namespace HPEngine.Hp3
+                         SDL_UploadToGPUBuffer(cp, &lsl, &ldr, false);
+                     }
+                 }
+-                if (gather)
++                if (gather || indexed)
+                 {
+                     var isl = new SDL_GPUTransferBufferLocation { transfer_buffer = _itb };
+                     var idr = new SDL_GPUBufferRegion { buffer = _ib, size = (uint)_idxUsed * 4 };
+@@ -2044,7 +2070,7 @@ namespace HPEngine.Hp3
+             var bind = stackalloc SDL_GPUTextureSamplerBinding[9];
+             // what the render pass has bound (a bind repeating it is skipped; render scheduling only): reset with each new pass
+             nint boundPipe = 0; bool smpBound = false, scissored = false;
+-            SDL_GPUBuffer* boundVb = null;
++            SDL_GPUBuffer* boundVb = null; bool boundIb = false;
+             var boundTex = stackalloc nint[9]; var boundSmp = stackalloc nint[9];
+             // begins the pass at item i (its run of draws ends at the next Clear or target change, item j)
+             void Begin(int i)
+@@ -2065,7 +2091,7 @@ namespace HPEngine.Hp3
+                 pass = SDL_BeginGPURenderPass(cmd, color, 1, depth);
+                 color->load_op = SDL_GPULoadOp.SDL_GPU_LOADOP_LOAD; depth->load_op = SDL_GPULoadOp.SDL_GPU_LOADOP_LOAD;
+                 clearPending = false;
+-                boundPipe = 0; boundVb = null; smpBound = false; scissored = false;
++                boundPipe = 0; boundVb = null; boundIb = false; smpBound = false; scissored = false;
+             }
+             void End(int i, string next)
+             {
+@@ -2140,7 +2166,7 @@ namespace HPEngine.Hp3
+                 }
+                 if (p.Pipe != boundPipe) { SDL_BindGPUGraphicsPipeline(pass, (SDL_GPUGraphicsPipeline*)p.Pipe); boundPipe = p.Pipe; }
+                 // a cached draw's vertices are in its list buffer or its gather buffer
+-                var dvb = p.LBuf >= 0 ? (SDL_GPUBuffer*)_lb[p.LBuf] : p.Cache is not null ? (SDL_GPUBuffer*)_gb[p.GChunk] : vb;
++                var dvb = p.LBuf >= 0 ? (SDL_GPUBuffer*)_lb[p.LBuf] : p.Cache is not null ? p.Idx ? p.Cache.Gpu : (SDL_GPUBuffer*)_gb[p.GChunk] : vb;
+                 if (dvb != boundVb) { var vbb = new SDL_GPUBufferBinding { buffer = dvb, offset = 0 }; SDL_BindGPUVertexBuffers(pass, 0, &vbb, 1); boundVb = dvb; }
+                 bool sameSmp = smpBound;
+                 for (int k = 0; k < 9 && sameSmp; k++) sameSmp = boundTex[k] == p.Tex[k] && boundSmp[k] == p.Smp[k];
+@@ -2159,7 +2185,12 @@ namespace HPEngine.Hp3
+                     SDL_SetGPUScissor(pass, &r);
+                     scissored = p.SW > 0;
+                 }
+-                SDL_DrawGPUPrimitives(pass, (uint)p.Count, 1, p.LBuf >= 0 ? (uint)p.LOff : p.Cache is not null ? (uint)p.GOff : (uint)(p.VOff / VFloats), 0);
++                if (p.Idx)
++                {
++                    if (!boundIb) { var ibb = new SDL_GPUBufferBinding { buffer = _ib, offset = 0 }; SDL_BindGPUIndexBuffer(pass, &ibb, SDL_GPUIndexElementSize.SDL_GPU_INDEXELEMENTSIZE_32BIT); boundIb = true; }
++                    SDL_DrawGPUIndexedPrimitives(pass, (uint)p.Count, 1, (uint)p.IOff, p.Cache is not null ? 0 : p.VOff / VFloats, 0);
++                }
++                else SDL_DrawGPUPrimitives(pass, (uint)p.Count, 1, p.LBuf >= 0 ? (uint)p.LOff : p.Cache is not null ? (uint)p.GOff : (uint)(p.VOff / VFloats), 0);
+                 if (p.Canvas) plCanvas++; else plWorld++;
+                 plVerts += p.Count;
+             }
