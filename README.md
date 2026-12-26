@@ -9,6 +9,10 @@ submodule) plus the patches here:
 | `dist/hp2.zip` | Harry Potter and the Chamber of Secrets | [installing, controls, settings](port/hp2/README.md) |
 | `dist/hp3.zip` | Harry Potter and the Prisoner of Azkaban | [installing, controls, settings](port/hp3/README.md) |
 
+**The hard part is HPEngine**, the open-source engine by Artem Nikonov and contributors that makes these games run without
+the original one. This project only packages and adapts it for handhelds; see [Credits](#credits). The adaptation was made
+[with AI](#use-of-ai).
+
 Each package works without the others. This repository and the packages contain no game files.
 
 ## Building
@@ -69,3 +73,32 @@ Started from the ports menu and played for a few minutes each, not from beginnin
 | Philosopher's Stone | menu, new game, loading, walking, camera, casting | 60 fps |
 | Chamber of Secrets | start screen, new game, cutscenes, walking, jumping, casting, menu, autosave, loading | about 60 fps, logic 28 steps/s |
 | Prisoner of Azkaban | movies, menus, new game, cutscenes, walking, camera, casting, doors, autosave, loading | about 60 fps, logic 17 to 30 steps/s |
+
+## Credits
+
+- **[HPEngine](https://github.com/artemnikonov/hpengine)**: Artem Nikonov and
+  [contributors](https://github.com/artemnikonov/hpengine/graphs/contributors). All of the engine is their work, apart
+  from the changes in `patches/`. If you like these ports, give their project a star.
+- **[PortMaster](https://portmaster.games)**: the PortMaster team, for the launcher, the runtime scripts and gptokeyb.
+- **Original games**: KnowWonder, published by Electronic Arts; Unreal Engine 1 and 2 by Epic Games.
+- Libraries that HPEngine ships with: [THIRD_PARTY_NOTICES.md](hpengine/THIRD_PARTY_NOTICES.md).
+
+These ports are unofficial. Please report problems with them here, not to the HPEngine developers, unless the problem also
+happens with an unmodified HPEngine.
+
+HPEngine is under the GNU General Public License, version 3 or later ([LICENSE](hpengine/LICENSE)), and so are the changes in
+`patches/`. Every package carries the license, the third-party notices and the patches.
+
+## Use of AI
+
+This port was created with AI. Claude, Anthropic's AI model, used through Claude Code, wrote the engine patches, the build
+and launch scripts and the documentation, and ran the tests listed above on the device. A person set the goals, supplied
+the games and the device, and reported problems found while playing.
+
+Expect mistakes, and review the patches before reusing them. This describes this repository only, not HPEngine itself.
+
+## Legal
+
+A fan project, not affiliated with, endorsed by or sponsored by Warner Bros. Entertainment, Wizarding World Digital,
+Electronic Arts, KnowWonder, Epic Games or J.K. Rowling. Harry Potter names and marks are trademarks of their owners. You need
+your own copy of each game.
